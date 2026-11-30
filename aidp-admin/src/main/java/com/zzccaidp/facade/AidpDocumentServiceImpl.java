@@ -30,6 +30,7 @@ import com.zzccaidp.service.knowledgebase.PersonalDatasetService;
 import com.zzccaidp.service.ragFlow.RagFlowService;
 import com.zzccaidp.service.ragFlow.dto.RagFlowPipelineDTO;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -92,6 +93,9 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
 
     @Autowired
     private DataSourceMapper dataSourceMapper;
+
+    @Autowired
+    private DocTypeMapper docTypeMapper;
 
     @Autowired
     private PersonalDatasetService personalDatasetService;
