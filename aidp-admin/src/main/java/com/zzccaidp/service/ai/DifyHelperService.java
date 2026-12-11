@@ -126,6 +126,9 @@ public class DifyHelperService {
 
     @Autowired
     private TemplateLastFileMapper templateLastFileMapper;
+
+    @Autowired
+    private PromptInjectionDetector promptInjectionDetector;
     /**
      * dify 文件上传URI
      */
@@ -255,6 +258,8 @@ public class DifyHelperService {
             docsAnalyzingInputDTO.setTemplate(getFileInfo(req, req.getTemplate()));
         }
         if (req.getPrompt() != null && !req.getPrompt().isEmpty()) {
+            // 提示注入防护：prompt 文件内容命中注入特征直接拒绝
+            promptInjectionDetector.checkPromptFile(req.getPrompt());
             docsAnalyzingInputDTO.setPrompt(getFileInfo(req, req.getPrompt()));
         }
         docsAnalyzingDTO.setInputs(docsAnalyzingInputDTO);

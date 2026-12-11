@@ -6,6 +6,7 @@ import com.zzccaidp.context.UserInfoContextHolder;
 import com.zzccaidp.dao.ai.AiFileResultDO;
 import com.zzccaidp.dao.ai.SysFileInfoDO;
 import com.zzccaidp.service.ai.DifyHelperService;
+import com.zzccaidp.service.ai.DifyRequestGuard;
 import com.zzccaidp.service.ai.SysFileInfoService;
 import com.zzccaidp.vo.ResHeader;
 import com.zzccaidp.vo.ai.*;
@@ -37,6 +38,9 @@ public class DifyDocsAnalyzingController {
 
     @Resource
     private DifyHelperService difyService;
+
+    @Autowired
+    private DifyRequestGuard difyRequestGuard;
 
     @Autowired
     private SysFileInfoService sysFileInfoService;
@@ -144,6 +148,8 @@ public class DifyDocsAnalyzingController {
             @RequestParam(value = "keyData", required = false) String keyData,
             @RequestParam(value = "templateId", required = false) String templateId
     ) {
+        // 防护：限流 + 每日配额 + 文件MD5防重放（analyzingStreamingNew 与 analyzingStreaming4Template 共用入口）
+        difyRequestGuard.guard(UserInfoContextHolder.getUserInfo(), file);
         AgainFileForAwsVO againFileForAwsVO = new AgainFileForAwsVO();
         againFileForAwsVO.setSuccessCode();
         DocsAnalyzingReq req = new DocsAnalyzingReq();
