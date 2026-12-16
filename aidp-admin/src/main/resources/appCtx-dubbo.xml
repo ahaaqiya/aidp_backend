@@ -21,4 +21,9 @@
     <dubbo:reference id="pullDocumentToRagFlow"
                      interface="com.athena.api.PullDocumentToRagFlow"
                      timeout="300000" retries="0"/>
+
+    <!-- 浙银理财消息中心推送消息接口（本地契约副本，原 zylcmcs-service-api，供异常邮件通知调用） -->
+    <dubbo:reference id="messageCenterSendService"
+                     interface="com.czb.zylcmcs.service.api.MessageCenterSendService"
+                     check="false"/>
 </beans>
