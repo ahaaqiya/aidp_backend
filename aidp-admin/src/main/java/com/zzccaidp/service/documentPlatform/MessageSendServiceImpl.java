@@ -13,6 +13,7 @@ import com.zzccaidp.vo.documentPlatform.EmailMessage;
 import cn.hutool.core.util.IdUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -47,6 +48,7 @@ public class MessageSendServiceImpl implements MessageSendService {
 
     private final static String SUCCESS_EMAIL = "000000";
 
+    //@Autowired(required = false)
     @Autowired
     private MessageCenterSendService messageCenterSendService;
 
@@ -81,6 +83,12 @@ public class MessageSendServiceImpl implements MessageSendService {
      * @param messageNoticeRequest 请求
      */
     private void sendMessageToMessageCenter(MessageHandleRequest messageNoticeRequest) {
+        // 本地联调桩环境：Dubbo 引用 bean 已被移除（LocalStubDubboReferenceRemover），
+        // 未注入提供者时跳过发送仅记日志；生产环境注入真实提供者不受影响
+/*        if (messageCenterSendService == null) {
+            log.warn("本地未注入消息中心 Dubbo 提供者（messageCenterSendService），跳过邮件发送");
+            return;
+        }*/
         try {
             log.info("调用浙银理财消息中心发送消息接口，请求参数：{}", JSON.toJSONString(messageNoticeRequest));
             MessageHandleResponse response = messageCenterSendService.batchSendMessageNotice(messageNoticeRequest);
@@ -113,9 +121,11 @@ public class MessageSendServiceImpl implements MessageSendService {
         MessageHandleRequest messageNoticeRequest = new MessageHandleRequest();
         JSONObject pushCommon = new JSONObject();
         JSONObject pushEmail = new JSONObject();
-        pushEmail.put(REL_TIME_FLAG_KEY, REAL_TIME);     // 实时标志，1:实时 0：非实时
+        // 实时标志按调用方传入（1:实时 0:非实时），未传时保留原默认实时
+        String resolvedRealTimeFlag = StringUtils.defaultIfBlank(realTimeFlag, REAL_TIME);
+        pushEmail.put(REL_TIME_FLAG_KEY, resolvedRealTimeFlag);
         pushEmail.put(PUSH_EMAIL_LIST, emailMessageList);       // 邮件列表，最多一百条
-        if (!REAL_TIME.equals(realTimeFlag)) {
+        if (!REAL_TIME.equals(resolvedRealTimeFlag)) {
             pushEmail.put(ORDER_TIME, orderTime);
         }
         pushCommon.put(PUSH_EMAIL_KEY, pushEmail);
