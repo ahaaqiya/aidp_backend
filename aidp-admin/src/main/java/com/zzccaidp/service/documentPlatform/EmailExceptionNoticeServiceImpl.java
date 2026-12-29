@@ -32,7 +32,9 @@ import java.util.stream.Collectors;
  *    的附件按 mailId 分组，同一封邮件的多个异常附件合并为一封通知；
  * 3. 正文形如「张三于2026-12-14 10:00:00发送的基金邮件邮件的a.xlsx、b.xlsx」，
  *    作为 {exception} 占位符替换进正文模板；
- * 4. 通过浙银理财消息中心投递（realTimeFlag=0，按 exception_email_send_time 定时发送）。
+ * 4. 通过浙银理财消息中心投递：服务级开关 exception_email_enabled 关闭时不发送；
+ *    实时标志读 exception_email_real_time_flag（0=定时按 exception_email_send_time 生成
+ *    orderTime 发送，1=实时发送不带 orderTime），不再写死。
  *
  * @author zhangtiantian
  */
@@ -61,6 +63,16 @@ public class EmailExceptionNoticeServiceImpl implements EmailExceptionNoticeServ
      * 默认发送时刻（HHmmss），配置列未填时使用
      */
     private final static String DEFAULT_SEND_TIME = "080000";
+
+    /**
+     * 消息中心实时发送标志：1=实时发送（不带 orderTime）
+     */
+    private final static String REAL_TIME_FLAG = "1";
+
+    /**
+     * 消息中心非实时发送标志：0=定时发送（按 orderTime）
+     */
+    private final static String SCHEDULED_FLAG = "0";
 
     /**
      * 表前缀候选（与 Python 侧 email_file_parsing 探测顺序一致：内网 zylcaidp、本地 zzccaidp）
@@ -94,8 +106,18 @@ public class EmailExceptionNoticeServiceImpl implements EmailExceptionNoticeServ
         if (CollectionUtils.isEmpty(excelParseResultList)) {
             return;
         }
-        // 从 email_parse_config 读取异常邮件配置（exception_email_* 7 个字段）
+        // 从 email_parse_config 读取异常邮件配置（服务级开关/实时标志 + 收件人等字段）
         EmailParseConfigDO emailParseConfig = loadEmailParseConfig(configCode);
+        // 服务级开关关闭（默认关）：不发送异常邮件
+        if (!Boolean.TRUE.equals(emailParseConfig.getExceptionEmailEnabled())) {
+            log.info("服务未开启异常邮件提醒，跳过异常邮件通知 configCode={}", configCode);
+            return;
+        }
+        if (StringUtils.isBlank(emailParseConfig.getExceptionEmailReceiver())) {
+            log.error("邮件解析配置未配置异常邮件收件人 configCode={}", configCode);
+            throw new BusinessException(ErrCodeEnum.M9001,
+                    "未配置异常邮件收件人（email_parse_config.exception_email_receiver，config_code=" + configCode + "）");
+        }
 
         // 取表头未匹配/附件内容提取失败/名称映射失败的附件然后根据mailId分组
         Map<String, List<ExcelParseResultVO>> exceptionExcelMap = excelParseResultList.stream()
@@ -129,11 +151,18 @@ public class EmailExceptionNoticeServiceImpl implements EmailExceptionNoticeServ
             emailMessageList.add(buildEmailMessage(emailParseConfig, filePath, content.toString()));
         }
         try {
-            // 批量发送邮件（realTimeFlag=0 按 orderTime 定时发送）
-            String sendTime = StringUtils.defaultIfBlank(emailParseConfig.getExceptionEmailSendTime(), DEFAULT_SEND_TIME);
-            messageSendService.sendMessageToEmail(emailMessageList, "0",
-                    DateUtil.getSysDate(DateCommon.DATE_PATTERN_DIGIT) + sendTime);
-            log.info("[基金邮件附件解析异常]邮件发送成功!");
+            // 实时标志按服务配置：1=实时发送（不带 orderTime）；0=定时发送（orderTime=当天日期+发送时刻）
+            String realTimeFlag = REAL_TIME_FLAG.equals(
+                    StringUtils.trimToEmpty(emailParseConfig.getExceptionEmailRealTimeFlag()))
+                    ? REAL_TIME_FLAG : SCHEDULED_FLAG;
+            String orderTime = null;
+            if (SCHEDULED_FLAG.equals(realTimeFlag)) {
+                String sendTime = StringUtils.defaultIfBlank(
+                        emailParseConfig.getExceptionEmailSendTime(), DEFAULT_SEND_TIME);
+                orderTime = DateUtil.getSysDate(DateCommon.DATE_PATTERN_DIGIT) + sendTime;
+            }
+            messageSendService.sendMessageToEmail(emailMessageList, realTimeFlag, orderTime);
+            log.info("[基金邮件附件解析异常]邮件发送成功! configCode={} realTimeFlag={}", configCode, realTimeFlag);
         } catch (Exception e) {
             log.error("邮件发送失败 {}", e.getMessage());
             throw new BusinessException(ErrCodeEnum.M9998, "异常邮件通知发送失败：" + e.getMessage());
@@ -142,7 +171,7 @@ public class EmailExceptionNoticeServiceImpl implements EmailExceptionNoticeServ
 
     /**
      * 读取邮件解析系统配置行（按 config_code 定位，与 Python 侧 get_config 口径一致）。
-     * 收件人未配置时直接报错，便于调用方定位配置问题。
+     * 服务级开关关闭时由调用方直接跳过发送；收件人校验在开启后再做。
      *
      * @param configCode 配置编码（email_parse_config.config_code）
      * @return 异常邮件相关配置
@@ -152,17 +181,20 @@ public class EmailExceptionNoticeServiceImpl implements EmailExceptionNoticeServ
         EmailParseConfigDO config;
         try {
             config = jdbcTemplate.queryForObject(
-                    "SELECT config_code, exception_email_receiver, exception_email_cc, exception_email_title, "
-                            + "exception_email_content, exception_email_send_time, exception_email_source, exception_email_nick_name "
+                    "SELECT config_code, exception_email_enabled, exception_email_receiver, exception_email_cc, "
+                            + "exception_email_title, exception_email_content, exception_email_send_time, "
+                            + "exception_email_real_time_flag, exception_email_source, exception_email_nick_name "
                             + "FROM " + table + " WHERE config_code = ?",
                     (rs, rowNum) -> {
                         EmailParseConfigDO row = new EmailParseConfigDO();
                         row.setConfigCode(rs.getString("config_code"));
+                        row.setExceptionEmailEnabled(rs.getBoolean("exception_email_enabled"));
                         row.setExceptionEmailReceiver(rs.getString("exception_email_receiver"));
                         row.setExceptionEmailCc(rs.getString("exception_email_cc"));
                         row.setExceptionEmailTitle(rs.getString("exception_email_title"));
                         row.setExceptionEmailContent(rs.getString("exception_email_content"));
                         row.setExceptionEmailSendTime(rs.getString("exception_email_send_time"));
+                        row.setExceptionEmailRealTimeFlag(rs.getString("exception_email_real_time_flag"));
                         row.setExceptionEmailSource(rs.getString("exception_email_source"));
                         row.setExceptionEmailNickName(rs.getString("exception_email_nick_name"));
                         return row;
@@ -172,10 +204,10 @@ public class EmailExceptionNoticeServiceImpl implements EmailExceptionNoticeServ
             throw new BusinessException(ErrCodeEnum.M9001,
                     "邮件解析配置不存在或读取失败（email_parse_config.config_code=" + configCode + "）");
         }
-        if (config == null || StringUtils.isBlank(config.getExceptionEmailReceiver())) {
-            log.error("邮件解析配置未配置异常邮件收件人 configCode={}", configCode);
+        if (config == null) {
+            log.error("邮件解析配置不存在 configCode={}", configCode);
             throw new BusinessException(ErrCodeEnum.M9001,
-                    "未配置异常邮件收件人（email_parse_config.exception_email_receiver，config_code=" + configCode + "）");
+                    "邮件解析配置不存在或读取失败（email_parse_config.config_code=" + configCode + "）");
         }
         return config;
     }
