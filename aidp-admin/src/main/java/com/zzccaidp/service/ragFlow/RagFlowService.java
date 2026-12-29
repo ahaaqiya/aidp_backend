@@ -18,9 +18,17 @@ public interface RagFlowService {
 
     boolean deleteRagDocument(String docId);
 
+    boolean deleteRagDocumentByIndex(String vectorId, String datasetId);
+
     boolean deleteRagDataset(DocTypeDO docTypeDO);
 
     void updateMetadata(String docId, Map<String, Object> oldMetadata);
+
+    /** 按当前索引精确定位，并将完整元数据同步至 RAGFlow。 */
+    void replaceDocumentMetadataByIndex(String vectorId, String datasetId, Map<String, Object> metadata);
+
+    /** 核对可访问数据集，确认指定索引已不在其中；查询失败必须抛出。 */
+    boolean isDocumentAbsentFromDataset(String vectorId, String datasetId);
 
     boolean submitVectorTask(String id,String operatorType);
 

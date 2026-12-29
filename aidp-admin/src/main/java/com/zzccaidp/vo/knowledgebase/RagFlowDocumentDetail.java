@@ -1,6 +1,9 @@
 package com.zzccaidp.vo.knowledgebase;
 
 import lombok.Data;
+import com.fasterxml.jackson.annotation.JsonProperty;
+
+import java.util.Map;
 
 @Data
 public class RagFlowDocumentDetail {
@@ -11,4 +14,6 @@ public class RagFlowDocumentDetail {
     private String type;
     private String chunkMethod;
     private String run;
+    @JsonProperty("meta_fields")
+    private Map<String, Object> metaFields;
 }

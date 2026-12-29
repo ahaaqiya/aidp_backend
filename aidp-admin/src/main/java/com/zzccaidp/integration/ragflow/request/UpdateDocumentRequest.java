@@ -1,6 +1,7 @@
 package com.zzccaidp.integration.ragflow.request;
 
 import com.alibaba.fastjson.parser.ParserConfig;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.PropertyNamingStrategy;
 import com.fasterxml.jackson.databind.annotation.JsonNaming;
 import lombok.Data;
@@ -12,6 +13,7 @@ import java.util.Map;
  * @date 2026/3/24
  */
 @JsonNaming(PropertyNamingStrategy.SnakeCaseStrategy.class)
+@JsonInclude(JsonInclude.Include.NON_NULL)
 @Data
 public class UpdateDocumentRequest {
 

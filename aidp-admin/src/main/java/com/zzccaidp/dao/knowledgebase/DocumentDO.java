@@ -61,6 +61,23 @@ public class DocumentDO {
     private String shardType;
 
     /**
+     * 文种标签（regulation/official_interpretation/news/implementation/notice/external_notice，空=未判定）
+     * V2（2026-11-30）探针产出，DDL 见 sql/20261130_01_document_kind_ref.sql。
+     * 平台自有列：Python 端 db_writer 写入；本 DO 声明后 updateByPrimaryKeySelective
+     * 会把它纳入动态 SET——Java 内存对象该字段恒为 null 时 Selective 跳过 null 不覆盖，
+     * 但严禁在 Java 侧手动 set 后 update（会清掉 Python 写入的值）。
+     */
+    @Column(name = "doc_kind")
+    private String docKind;
+
+    /**
+     * 指向的规范文号（如 法释〔2026〕19号；解读/细则类关联原文用，空=无指向）
+     * V2（2026-11-30）探针产出，平台自有列；写入约定同 docKind。
+     */
+    @Column(name = "ref_doc_no")
+    private String refDocNo;
+
+    /**
      * 来源名称
      */
     @Column(name = "source_name")

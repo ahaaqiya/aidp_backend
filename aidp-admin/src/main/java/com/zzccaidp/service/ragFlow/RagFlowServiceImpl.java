@@ -12,11 +12,7 @@ import com.zzccaidp.exception.BusinessException;
 import com.zzccaidp.facade.AidpDocumentServiceImpl;
 import com.zzccaidp.in.DocumentAddIn;
 import com.zzccaidp.integration.ragflow.RagFlowIntegrationService;
-import com.zzccaidp.integration.ragflow.dto.MetadataDelete;
-import com.zzccaidp.integration.ragflow.dto.MetadataUpdate;
-import com.zzccaidp.integration.ragflow.dto.UpdateMetadataSelector;
 import com.zzccaidp.integration.ragflow.request.ChunkDocumentRequest;
-import com.zzccaidp.integration.ragflow.request.UpdateDocMetadataRequest;
 import com.zzccaidp.integration.ragflow.request.UpdateDocumentRequest;
 import com.zzccaidp.integration.ragflow.request.UploadDocumentRequest;
 import com.zzccaidp.integration.ragflow.response.DeleteDatasetResponse;
@@ -26,7 +22,6 @@ import com.zzccaidp.integration.ragflow.response.UploadDocumentResponse;
 import com.zzccaidp.mapper.knowledgebase.DocTypeMapper;
 import com.zzccaidp.mapper.knowledgebase.DocumentMapper;
 import com.zzccaidp.service.ragFlow.dto.RagFlowPipelineDTO;
-import com.zzccaidp.util.CollectUtil;
 import com.zzccaidp.util.StringUtil;
 import com.zzccaidp.vo.knowledgebase.RagFlowDocumentDetail;
 import com.zzccaidp.vo.knowledgebase.RagFlowDocumentListDetail;
@@ -156,51 +151,47 @@ public class RagFlowServiceImpl implements RagFlowService {
     @Override
     public void updateMetadata(String docId, Map<String, Object> oldMetadata) {
         DocumentDO sourceDoc = this.getDocInfo(docId);
-        this.updateDocumentMetaData2RagFlow(sourceDoc, oldMetadata);
+        if (StringUtil.isBlank(sourceDoc.getVectorId())) {
+            return;
+        }
+        Map<String, Object> metadata = StringUtil.isBlank(sourceDoc.getMetadata())
+                ? new LinkedHashMap<>()
+                : JSONObject.parseObject(sourceDoc.getMetadata(), new TypeReference<Map<String, Object>>(){});
+        replaceDocumentMetadataByIndex(sourceDoc.getVectorId(), sourceDoc.getDatasetId(), metadata);
     }
 
-    private void updateDocumentMetaData2RagFlow(DocumentDO sourceDoc, Map<String, Object> oldMetadata) {
-        if (StringUtil.isBlank(sourceDoc.getVectorId()) || StringUtil.isBlank(sourceDoc.getDatasetId())) {
-            log.info("文档-{}-未向量化无需更新", sourceDoc.getName());
+    @Override
+    public void replaceDocumentMetadataByIndex(String vectorId, String datasetId, Map<String, Object> metadata) {
+        if (StringUtil.isBlank(vectorId) || StringUtil.isBlank(datasetId) || metadata == null) {
+            throw new BusinessException(ErrCodeEnum.M7006);
+        }
+        Map<String, Object> projected = new LinkedHashMap<>(metadata);
+        projected.remove("_kb_control");
+
+        RagFlowDocumentListDetail detail = ragFlowIntegrationService.getRagDocumentDetail(vectorId, datasetId);
+        if (detail != null && detail.getDocs() != null && detail.getDocs().stream()
+                .anyMatch(doc -> vectorId.equals(doc.getId()) && projected.equals(doc.getMetaFields()))) {
             return;
         }
 
-        UpdateDocMetadataRequest updateDocMetadataRequest = new UpdateDocMetadataRequest();
-        updateDocMetadataRequest.setDatasetId(sourceDoc.getDatasetId());
-        UpdateMetadataSelector updateMetadataSelector = new UpdateMetadataSelector();
-        updateMetadataSelector.setDocumentIds(Collections.singletonList(sourceDoc.getVectorId()));
-        updateDocMetadataRequest.setSelector(updateMetadataSelector);
-        // 先清空已有的
-        if (!CollectUtil.isEmpty4Map(oldMetadata)) {
-            log.info("清空文档-{}-已有元数据：{}", sourceDoc.getName(), sourceDoc.getMetadata());
-            Set<String> keys = oldMetadata.keySet();
-            List<MetadataDelete> deletes = keys.stream().map(key -> {
-                MetadataDelete metadataDelete = new MetadataDelete();
-                metadataDelete.setKey(key);
-                return metadataDelete;
-            }).collect(Collectors.toList());
-            updateDocMetadataRequest.setDeletes(deletes);
-            ragFlowIntegrationService.updateDocumentMetadata(updateDocMetadataRequest);
+        // 完整 PUT 原子替换属性，支持删除键及空数组；增量接口会对数组取并集。
+        UpdateDocumentRequest request = new UpdateDocumentRequest();
+        request.setDocumentId(vectorId);
+        request.setDatasetId(datasetId);
+        request.setMetaFields(projected);
+        try {
+            ragFlowIntegrationService.updateDocument(request);
+        } catch (RuntimeException first) {
+            // 完整替换具有幂等性，响应超时或瞬时故障时重复提交同一目标快照。
+            log.warn("RAGFlow 元数据同步失败，重试一次，datasetId={}, vectorId={}", datasetId, vectorId);
+            ragFlowIntegrationService.updateDocument(request);
         }
-
-        if (StringUtil.isBlank(sourceDoc.getMetadata())) {
-            log.info("文档-{}-元数据为空无需更新", sourceDoc.getName());
-            return;
-        }
-        // 更新现在的
-        updateDocMetadataRequest.setDeletes(null);
-        Map<String, Object> metadata = JSONObject.parseObject(sourceDoc.getMetadata(), new TypeReference<Map<String, Object>>(){});
-
-        List<MetadataUpdate> metadataUpdates = metadata.entrySet().stream().map(entry -> {
-            MetadataUpdate metadataUpdate = new MetadataUpdate();
-            metadataUpdate.setKey(entry.getKey());
-            metadataUpdate.setValue(entry.getValue());
-            return metadataUpdate;
-        }).collect(Collectors.toList());
-        updateDocMetadataRequest.setUpdates(metadataUpdates);
-        ragFlowIntegrationService.updateDocumentMetadata(updateDocMetadataRequest);
     }
 
+    @Override
+    public boolean isDocumentAbsentFromDataset(String vectorId, String datasetId) {
+        return ragFlowIntegrationService.isDocumentAbsentFromDataset(vectorId, datasetId);
+    }
 
     private void saveDocument(DocumentDO documentDO) {
         documentDO.setUpdateTime(new Date());
@@ -208,6 +199,11 @@ public class RagFlowServiceImpl implements RagFlowService {
         documentMapper.updateByPrimaryKeySelective(documentDO);
     }
 
+
+    @Override
+    public boolean deleteRagDocumentByIndex(String vectorId, String datasetId) {
+        return deleteRagDocument(vectorId, datasetId);
+    }
 
     private boolean deleteRagDocument(String vecId, String datasetId) {
         RagFlowResponse<DeleteDocumentResponse> res = new RagFlowResponse<>();

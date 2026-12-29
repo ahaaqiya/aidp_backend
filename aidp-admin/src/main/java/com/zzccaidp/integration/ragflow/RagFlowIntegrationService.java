@@ -26,4 +26,6 @@ public interface RagFlowIntegrationService {
     RagFlowResponse<DeleteDatasetResponse> deleteRagDataset(String datasetId);
 
     RagFlowDocumentListDetail getRagDocumentDetail(String vectorId, String datasetId);
+
+    boolean isDocumentAbsentFromDataset(String vectorId, String datasetId);
 }

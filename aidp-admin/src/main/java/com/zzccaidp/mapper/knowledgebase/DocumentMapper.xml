@@ -52,6 +52,20 @@
         WHERE id = #{id}
     </select>
 
+    <select id="selectByIdForMetadataUpdate" resultMap="BaseResultMap">
+        SELECT <include refid="Base_Column_List"/>
+        FROM document
+        WHERE id = #{id}
+        FOR UPDATE
+    </select>
+
+    <select id="selectSourceForLifecycleUpdate" resultMap="BaseResultMap">
+        SELECT <include refid="Base_Column_List"/>
+        FROM document
+        WHERE doc_id = #{docId} AND channel = #{channel}
+        FOR UPDATE
+    </select>
+
     <select id="selectByDocId" resultType="com.zzccaidp.dao.knowledgebase.DocumentDO">
         SELECT
         d.id,
@@ -90,10 +104,9 @@
         WHERE d.doc_id = #{docId}
     </select>
 
-    <!-- 按 docId + channel 查询单条【公共库专用】：
-         关联 doc_type 表取 datasetId（公共库 datasetId 来自 doc_type.dataset_id）。
-         个人知识库文档（doc_type='personal'）按设计不在 doc_type 表登记，会因此被连表过滤，
-         故个人库渠道改走下方专用 SQL selectPersonalByDocIdAndChannel，不由本方法承担。 -->
+    <!-- 按 docId + channel 查询单条【公共库同步专用】：
+         待分类或历史分类暂无 doc_type 映射时仍须定位原 document，避免重复新增或漏投探针任务。
+         datasetId 仅在存在对应库配置时返回。个人库渠道仍由专用 SQL 查询。 -->
     <select id="findByDocIdAndChannel" resultType="com.zzccaidp.dao.knowledgebase.DocumentDO">
         SELECT
         d.id,
@@ -127,9 +140,9 @@
         dt.dataset_id as datasetId,
         d.status as status
         FROM document d
-        JOIN doc_type dt ON d.doc_type = dt.code
+        LEFT JOIN doc_type dt ON d.doc_type = dt.code
         WHERE d.doc_id = #{docId}
-        and channel=#{channel}
+        and d.channel=#{channel}
     </select>
 
     <select id="selectByDataSourceId" resultMap="BaseResultMap">
@@ -389,6 +402,13 @@
         SET doc_type = #{docType},
         doc_type_name = #{docTypeName},
         update_time = NOW()
+        WHERE id = #{id}
+    </update>
+
+    <update id="updateDocTypeAfterIndexDelete">
+        UPDATE document
+        SET doc_type = #{docType}, doc_type_name = #{docTypeName},
+            vector_id = NULL, task_status = #{taskStatus}, update_time = NOW()
         WHERE id = #{id}
     </update>
 

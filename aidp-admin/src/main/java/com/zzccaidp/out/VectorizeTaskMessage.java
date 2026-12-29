@@ -35,15 +35,15 @@ public class VectorizeTaskMessage implements Serializable {
     /** 文档元数据（JSON 字符串） */
     private String metadata;
 
-    /** 旧向量ID（update 时用于先删旧向量） */
+    /** 旧向量ID（用于校验任务及切换后清理旧索引） */
     private String oldVectorId;
 
-    /** 是否跳过 Python 大模型分类（true=沿用 Java 落库 doc_type，如 personal/oicc 渠道） */
+    /** 是否跳过 Python 大模型分类（个人知识库沿用固定归属） */
     private Boolean skipClassify;
 
     /** 重试次数（投递时固定为 0，Python 端消费重试时自增） */
     private Integer retryCount;
 
-    /** 知识库类型 */
+    /** 本次同步源明确指定的知识库类型，未指定传空串 */
     private String docType;
 }

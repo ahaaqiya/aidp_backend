@@ -23,7 +23,6 @@ import com.zzccaidp.vo.PageResponse;
 import com.zzccaidp.vo.knowledgebase.DocumentIn;
 import com.zzccaidp.vo.knowledgebase.DocumentOut;
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.pagehelper.PageHelper;
 import com.github.pagehelper.PageInfo;
@@ -32,8 +31,13 @@ import org.apache.commons.io.FilenameUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.interceptor.TransactionAspectSupport;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 import javax.servlet.http.HttpServletResponse;
@@ -77,6 +81,9 @@ public class DocumentService {
 
     @Autowired
     private RagFlowService ragFlowService;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
 
     @Autowired
     private DataSourceMapper dataSourceMapper;
@@ -148,7 +155,7 @@ public class DocumentService {
 
     @Transactional(rollbackFor = Exception.class)
     public DocumentDO updateDocType(Long id, String docType, String docTypeName) {
-        DocumentDO doc = documentMapper.selectById(id);
+        DocumentDO doc = documentMapper.selectByIdForMetadataUpdate(id);
         if (doc == null) {
             return null;
         }
@@ -156,18 +163,14 @@ public class DocumentService {
             throw new RuntimeException("无法从有效数据集移动至人工审核库");
         }
         if (doc.getVectorId() != null && !doc.getVectorId().isEmpty()) {
-            boolean success = ragFlowService.deleteRagDocument(doc.getDocId());
-            if (!success) {
-                log.error("向量库文档删除失败，docId={}", doc.getDocId());
-                throw new RuntimeException("更新文档类型时，向量库数据删除失败");
-            }
+            deleteCurrentIndex(doc);
             doc.setVectorId(null);
             doc.setTaskStatus("pending");
             log.info("向量库文档删除成功，docId={}", doc.getDocId());
         }
         doc.setDocType(docType);
         doc.setDocTypeName(docTypeName);
-        documentMapper.updateByPrimaryKey(doc);
+        documentMapper.updateDocTypeAfterIndexDelete(id, docType, docTypeName, doc.getTaskStatus());
         return doc;
     }
 
@@ -234,25 +237,19 @@ public class DocumentService {
 
     @Transactional(rollbackFor = Exception.class)
     public boolean delete(Long id) {
-        DocumentDO doc = documentMapper.selectById(id);
+        DocumentDO doc = documentMapper.selectByIdForMetadataUpdate(id);
         if (doc == null) {
             return false;
         }
         try {
             if (doc.getVectorId() != null && !doc.getVectorId().isEmpty()) {
-                boolean success = ragFlowService.deleteRagDocument(doc.getDocId());
-                if (!success) {
-                    log.error("删除ragFlow文件失败");
-                    TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
-                    return false;
-                }
+                deleteCurrentIndex(doc);
                 doc.setVectorId(null);
             }
             if (doc.getBucketPath() != null && !doc.getBucketPath().isEmpty()) {
                 amazonS3Util.deleteFile(doc.getBucketPath(), doc.getBucketName());
                 doc.setBucketPath(null);
             }
-            documentMapper.updateByPrimaryKey(doc);
             documentMapper.deleteById(id);
         } catch (Exception e) {
             log.error("删除文档失败", e);
@@ -279,18 +276,20 @@ public class DocumentService {
 
     @Transactional(rollbackFor = Exception.class)
     public DocumentDO updateMetadata(Long id, Map<String, Object> metadata) {
-        DocumentDO doc = documentMapper.selectById(id);
+        if (metadata == null) {
+            throw new IllegalArgumentException("文档元数据必须为 JSON 对象");
+        }
+        DocumentDO doc = documentMapper.selectByIdForMetadataUpdate(id);
         if (doc != null) {
             try {
-                String metadataJson = objectMapper.writeValueAsString(metadata);
-                Map<String, Object> oldMetadataJson = objectMapper.readValue(doc.getMetadata(),
-                        new TypeReference<Map<String, Object>>() {
-                        });
-                documentMapper.updateMetadata(id, metadataJson);
-                if (doc.getVectorId() != null && !doc.getVectorId().isEmpty()) {
-                    ragFlowService.updateMetadata(doc.getDocId(), oldMetadataJson);
+                Map<String, Object> oldMetadata = KnowledgeMetadataMerge.readObject(objectMapper, doc.getMetadata());
+                if (!oldMetadata.equals(metadata)) {
+                    String metadataJson = objectMapper.writeValueAsString(metadata);
+                    documentMapper.updateMetadata(id, metadataJson);
+                    doc.setMetadata(metadataJson);
                 }
-                doc.setMetadata(metadataJson);
+                // 明确保存时也对账远端，可修复上次响应异常造成的元数据不一致。
+                synchronizeCurrentIndexMetadata(doc, oldMetadata, metadata, false);
             } catch (JsonProcessingException e) {
                 throw new RuntimeException("更新元数据JSON转换失败", e);
             }
@@ -425,6 +424,164 @@ public class DocumentService {
 
     public void updateByDocId(DocumentDO sourceDoc) {
         documentMapper.updateByPrimaryKeySelective(sourceDoc);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public DocumentDO updateSourceDocument(DocumentDO sourceDoc, String incomingMetadata, boolean explicitType) {
+        DocumentDO current = documentMapper.selectByIdForMetadataUpdate(sourceDoc.getId());
+        if (current == null) {
+            throw new IllegalStateException("待同步文档不存在");
+        }
+        Map<String, Object> previousMetadata;
+        Map<String, Object> mergedMetadata;
+        try {
+            previousMetadata = KnowledgeMetadataMerge.readObject(objectMapper, current.getMetadata());
+            sourceDoc.setMetadata(KnowledgeMetadataMerge.mergeSource(
+                    objectMapper, current.getMetadata(), incomingMetadata));
+            mergedMetadata = KnowledgeMetadataMerge.readObject(objectMapper, sourceDoc.getMetadata());
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("源文档元数据必须为合法 JSON 对象", e);
+        }
+        // 使用加锁后的真实索引，避免同步过程中已完成的索引切换被旧实体覆盖。
+        if (!explicitType) {
+            sourceDoc.setDocType(current.getDocType());
+            sourceDoc.setDocTypeName(current.getDocTypeName());
+        }
+        boolean indexTypeChanged = !Objects.equals(current.getDocType(), sourceDoc.getDocType())
+                || !Objects.equals(current.getOwnDatasetId(), sourceDoc.getOwnDatasetId());
+        if (indexTypeChanged) {
+            deleteCurrentIndex(current);
+            sourceDoc.setVectorId("");
+        } else {
+            sourceDoc.setVectorId(current.getVectorId());
+        }
+        // 这些标签由 Python 探针维护，源同步不使用旧实体覆盖。
+        sourceDoc.setDocKind(null);
+        sourceDoc.setRefDocNo(null);
+        documentMapper.updateByPrimaryKeySelective(sourceDoc);
+        // 当前索引在 Python 构建新索引期间仍可检索，源权限及其他属性立即同步。
+        // 换库流程已经删除旧索引，新的属性随新向量化任务下发。
+        if (!indexTypeChanged && !previousMetadata.equals(mergedMetadata)) {
+            if (!synchronizeCurrentIndexMetadata(current, previousMetadata, mergedMetadata, true)) {
+                // 已通过可访问的数据集列表确认旧索引不存在，清理失效引用并允许后续向量化重建。
+                sourceDoc.setVectorId("");
+                documentMapper.updateByPrimaryKeySelective(sourceDoc);
+            }
+        }
+        return current;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public DocumentDO deleteSourceDocument(String docId, String channel) {
+        DocumentDO current = documentMapper.selectSourceForLifecycleUpdate(docId, channel);
+        if (current == null) {
+            return null;
+        }
+        deleteCurrentIndex(current);
+        documentMapper.deleteById(current.getId());
+        return current;
+    }
+
+    private void deleteCurrentIndex(DocumentDO doc) {
+        if (doc.getVectorId() == null || doc.getVectorId().isEmpty()) {
+            return;
+        }
+        if (!ragFlowService.deleteRagDocumentByIndex(doc.getVectorId(), resolveIndexDatasetId(doc))) {
+            throw new BusinessException(M7006);
+        }
+    }
+
+    private boolean synchronizeCurrentIndexMetadata(DocumentDO doc, Map<String, Object> previous,
+                                                     Map<String, Object> metadata, boolean allowMissing) {
+        if (doc.getVectorId() == null || doc.getVectorId().isEmpty()) {
+            return true;
+        }
+        String datasetId = resolveIndexDatasetId(doc);
+        try {
+            ragFlowService.replaceDocumentMetadataByIndex(doc.getVectorId(), datasetId, metadata);
+            if (!previous.equals(metadata)) {
+                reconcileMetadataOnRollback(doc.getId(), doc.getVectorId());
+            }
+            return true;
+        } catch (RuntimeException failure) {
+            if (allowMissing) {
+                try {
+                    if (ragFlowService.isDocumentAbsentFromDataset(doc.getVectorId(), datasetId)) {
+                        log.warn("当前索引已不存在，将重新向量化，id={}, vectorId={}", doc.getId(), doc.getVectorId());
+                        return false;
+                    }
+                } catch (RuntimeException checkFailure) {
+                    if (failure != checkFailure) {
+                        failure.addSuppressed(checkFailure);
+                    }
+                }
+            }
+            // 远端可能已应用 PUT 但响应丢失。仍持有文档行锁时尝试恢复数据库原有投影。
+            if (!previous.equals(metadata)) {
+                try {
+                    ragFlowService.replaceDocumentMetadataByIndex(doc.getVectorId(), datasetId, previous);
+                } catch (RuntimeException rollbackFailure) {
+                    log.error("RAGFlow 元数据恢复失败，需重新同步核对，id={}, datasetId={}, vectorId={}",
+                            doc.getId(), datasetId, doc.getVectorId());
+                    reconcileMetadataOnRollback(doc.getId(), doc.getVectorId());
+                    if (failure != rollbackFailure) {
+                        failure.addSuppressed(rollbackFailure);
+                    }
+                }
+            }
+            throw failure;
+        }
+    }
+
+    private void reconcileMetadataOnRollback(Long id, String vectorId) {
+        if (!TransactionSynchronizationManager.isActualTransactionActive()
+                || !TransactionSynchronizationManager.isSynchronizationActive()) {
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(int status) {
+                if (status == STATUS_COMMITTED) {
+                    return;
+                }
+                // SQL 提交失败时远端 PUT 可能已成功。重新获取实际主库行和行锁，
+                // 避免以旧快照覆盖事务回滚后其他线程已完成的权限更新或索引切换。
+                TransactionTemplate recovery = new TransactionTemplate(transactionManager);
+                recovery.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                try {
+                    recovery.executeWithoutResult(ignored -> {
+                        DocumentDO latest = documentMapper.selectByIdForMetadataUpdate(id);
+                        if (latest == null || !Objects.equals(vectorId, latest.getVectorId())) {
+                            return;
+                        }
+                        try {
+                            Map<String, Object> committed = KnowledgeMetadataMerge.readObject(objectMapper, latest.getMetadata());
+                            ragFlowService.replaceDocumentMetadataByIndex(vectorId, resolveIndexDatasetId(latest), committed);
+                        } catch (JsonProcessingException e) {
+                            throw new IllegalStateException("回滚后的元数据无法解析", e);
+                        }
+                    });
+                } catch (RuntimeException recoveryFailure) {
+                    log.error("事务回滚后 RAGFlow 元数据对账失败，需重新同步，id={}, vectorId={}", id, vectorId);
+                }
+            }
+        });
+    }
+
+    private String resolveIndexDatasetId(DocumentDO doc) {
+        String datasetId = doc.getOwnDatasetId();
+        if (datasetId == null || datasetId.isEmpty()) {
+            DocTypeDO type = docTypeMapper.selectByCode(doc.getDocType());
+            datasetId = type == null ? null : type.getDatasetId();
+        }
+        if (datasetId == null || datasetId.isEmpty()) {
+            throw new BusinessException(M7005);
+        }
+        return datasetId;
+    }
+
+    public void markVectorTaskFailed(Long id) {
+        documentMapper.updateTaskStatus(id, "failed");
     }
 
     public void deleteByDocId(Long id) {

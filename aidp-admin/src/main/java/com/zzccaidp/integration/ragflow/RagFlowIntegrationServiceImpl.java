@@ -13,6 +13,7 @@ import com.zzccaidp.integration.ragflow.request.*;
 import com.zzccaidp.integration.ragflow.response.*;
 import com.zzccaidp.mapper.knowledgebase.DocumentMapper;
 import com.zzccaidp.vo.knowledgebase.RagFlowDocumentListDetail;
+import com.zzccaidp.vo.knowledgebase.RagFlowDocumentDetail;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.ObjectUtils;
@@ -29,7 +30,10 @@ import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
 
 import javax.annotation.Resource;
+import java.time.Duration;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.List;
 
 /**
@@ -149,18 +153,21 @@ public class RagFlowIntegrationServiceImpl implements RagFlowIntegrationService 
     @Override
     public UpdateDocumentResponse updateDocument(UpdateDocumentRequest updateDocumentRequest) {
         try {
-            log.info("请求ragFlow更新文档信息，param：{}", JSON.toJSONString(updateDocumentRequest));
-            RagFlowResponse<UpdateDocumentResponse> res = webClient.put()
+            log.info("请求ragFlow更新文档信息，datasetId={}, documentId={}",
+                    updateDocumentRequest.getDatasetId(), updateDocumentRequest.getDocumentId());
+            Mono<RagFlowResponse<UpdateDocumentResponse>> response = webClient.put()
                     .uri(RagFlowConstant.UPDATE_DOCUMENT_URI, updateDocumentRequest.getDatasetId(), updateDocumentRequest.getDocumentId())
                     .header("Authorization", "Bearer " + apiKey)
                     .contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(updateDocumentRequest)
                     .retrieve()
                     .bodyToMono(new ParameterizedTypeReference<RagFlowResponse<UpdateDocumentResponse>>() {
-                    })
-                    .block();
+                    });
+            RagFlowResponse<UpdateDocumentResponse> res = updateDocumentRequest.getChunkMethod() == null
+                    && updateDocumentRequest.getParserConfig() == null
+                    ? response.block(Duration.ofSeconds(15)) : response.block();
             if (ObjectUtils.isEmpty(res) || !RagFlowConstant.HTTP_SUCCESS.equals(res.getCode())) {
-                log.error("ragFlo更新文档请求失败， 响应：{}", res);
+                log.error("ragFlow更新文档请求失败，code={}", res == null ? null : res.getCode());
                 throw new RagFlowException(ErrCodeEnum.M7001);
             }
             return res.getData();
@@ -262,7 +269,7 @@ public class RagFlowIntegrationServiceImpl implements RagFlowIntegrationService 
                             resp -> Mono.error(new RuntimeException("接口请求失败，HTTP状态码： " + resp.statusCode())))
                     .bodyToMono(new ParameterizedTypeReference<RagFlowResponse<RagFlowDocumentListDetail>>() {
                     })
-                    .block();
+                    .block(Duration.ofSeconds(15));
             if (ObjectUtils.isEmpty(res) || !RagFlowConstant.HTTP_SUCCESS.equals(res.getCode())) {
                 log.error("ragFlow查询文档详情失败， 响应：{}", res);
                 return null;
@@ -271,6 +278,61 @@ public class RagFlowIntegrationServiceImpl implements RagFlowIntegrationService 
         } catch (Exception be) {
             log.error("ragFlow查询文档详情失败", be);
             return null;
+        }
+    }
+    @Override
+    public boolean isDocumentAbsentFromDataset(String vectorId, String datasetId) {
+        // 详情接口的 102 同时可能表示无权访问或文档不存在。仅依据可正常读取的数据集列表判定。
+        RagFlowDocumentListDetail direct = getRagDocumentDetail(vectorId, datasetId);
+        if (direct != null && direct.getDocs() != null && direct.getDocs().stream()
+                .anyMatch(doc -> vectorId.equals(doc.getId()))) {
+            return false;
+        }
+        Set<String> seen = new HashSet<>();
+        Integer expectedTotal = null;
+        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        for (int page = 1; ; page++) {
+            if (System.nanoTime() >= deadline) {
+                throw new RagFlowException(ErrCodeEnum.M7006);
+            }
+            final int currentPage = page;
+            RagFlowResponse<RagFlowDocumentListDetail> response = webClient.get()
+                    .uri(builder -> builder.path(RagFlowConstant.UPLOAD_DOCUMENT_URI)
+                            .queryParam("page", currentPage).queryParam("page_size", 100).build(datasetId))
+                    .header("Authorization", "Bearer " + apiKey)
+                    .retrieve()
+                    .bodyToMono(new ParameterizedTypeReference<RagFlowResponse<RagFlowDocumentListDetail>>() {})
+                    .block(Duration.ofSeconds(15));
+            if (response == null || !RagFlowConstant.HTTP_SUCCESS.equals(response.getCode())
+                    || response.getData() == null || response.getData().getDocs() == null) {
+                throw new RagFlowException(ErrCodeEnum.M7006);
+            }
+            RagFlowDocumentListDetail detail = response.getData();
+            if (detail.getTotal() == null || detail.getTotal() < 0) {
+                throw new RagFlowException(ErrCodeEnum.M7006);
+            }
+            if (expectedTotal == null) {
+                expectedTotal = detail.getTotal();
+            } else if (!expectedTotal.equals(detail.getTotal())) {
+                throw new RagFlowException(ErrCodeEnum.M7006);
+            }
+            for (RagFlowDocumentDetail doc : detail.getDocs()) {
+                if (doc == null || doc.getId() == null || !seen.add(doc.getId())) {
+                    throw new RagFlowException(ErrCodeEnum.M7006);
+                }
+                if (vectorId.equals(doc.getId())) {
+                    return false;
+                }
+            }
+            if (seen.size() == expectedTotal) {
+                // 数据集同时发生新增/删除时总数可能相同，返回缺失前再按精确 ID 核验。
+                RagFlowDocumentListDetail latest = getRagDocumentDetail(vectorId, datasetId);
+                return latest == null || latest.getDocs() == null || latest.getDocs().stream()
+                        .noneMatch(doc -> vectorId.equals(doc.getId()));
+            }
+            if (seen.size() > expectedTotal || detail.getDocs().isEmpty()) {
+                throw new RagFlowException(ErrCodeEnum.M7006);
+            }
         }
     }
 }

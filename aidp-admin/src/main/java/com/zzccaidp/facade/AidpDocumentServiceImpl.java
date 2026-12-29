@@ -146,8 +146,8 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
                 documentAddOut.setResultmsg(SUCCESS.getErrMsg());
                 documentAddOut.setResultcode(SUCCESS.getErrCode());
             } else {
-                documentAddOut.setResultmsg(M0022.getErrMsg() + "，成功" + success + "条，失败" + fail + "条");
-                documentAddOut.setResultcode(M0022.getErrCode());
+                documentAddOut.setResultmsg(M0021.getErrMsg() + "，成功" + success + "条，失败" + fail + "条");
+                documentAddOut.setResultcode(M0021.getErrCode());
             }
             // 去掉失败 docIds 尾部多余逗号
             String failedDocIds = stringBuilder.toString();
@@ -188,7 +188,7 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
      * 投递向量化任务到 Redis List 队列（供 Python 端消费）。
      *
      * <p>消息体与 Python 端 VectorizeTask 字段一一对应；分片方式/知识库分类由 Python 端大模型判定后
-     * 直接写库（document.shard_type / document.doc_type），Java 端不校验、不传入这两个值。
+     * 直接写库（document.shard_type / document.doc_type），Java 端仅透传来源明确指定的分类。
      * bucketName/bucketPath 取自落库后的 document 记录（persistDocument 阶段已完成 S3 转存并回填）。</p>
      *
      * @param documentAddIn 已落库的待向量化文档入参
@@ -210,9 +210,10 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
         // 兜底：vectorId(新增场景)/metadata 可能为 null，转空串避免 Python 端 pydantic str 字段解析失败丢消息
         message.setMetadata(sourceDoc.getMetadata() == null ? "" : sourceDoc.getMetadata());
         message.setOldVectorId(sourceDoc.getVectorId() == null ? "" : sourceDoc.getVectorId());
-        // 个人库/制度库渠道分类由 Java 落库定死，Python 端跳过分类判定
-        message.setSkipClassify(isPersonalChannel(sourceDoc.getChannel()) || "oicc".equals(sourceDoc.getChannel()));
-        message.setDocType(sourceDoc.getDocType());
+        // 公共文档统一进入探针；仅个人库沿用固定归属。已落库的分类用于定位旧索引，
+        // 不能当成同步源本次明确指定的分类。
+        message.setSkipClassify(isPersonalChannel(sourceDoc.getChannel()));
+        message.setDocType(message.getSkipClassify() ? PERSONAL_DOC_TYPE : sourceDocType(documentAddIn));
         message.setRetryCount(0);
         addTaskToQueue(message);
     }
@@ -246,8 +247,7 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
     public void extracted(DocumentAddIn documentAddIn) {
 
         if ("delete".equals(documentAddIn.getDocOperatorType())) {
-            //
-            ragFlowService.deleteRagDocument(documentAddIn.getDocId());
+            // 删除由文档服务在行锁内定位当前索引。
             //插入操作历史记录
             insertDocChangeRecord(documentAddIn);
             //删除数据库文档记录以及xsky桶记录
@@ -267,7 +267,8 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
 
     private void deleteDocument(DocumentAddIn documentAddIn) {
         //删除时清掉向量id，更新状态为删除
-        DocumentDO sourceDoc = findSourceDoc(documentAddIn.getDocId(), documentAddIn.getChannel());
+        DocumentDO sourceDoc = documentService.deleteSourceDocument(
+                documentAddIn.getDocId(), documentAddIn.getChannel());
         if (Objects.isNull(sourceDoc)) {
             // 幂等处理：AIDP 中没有该文档，说明其从未成功推送或已被删除，按「已删除」视为成功。
             // 原实现在此抛 M0017，会让调用方（zsk）把整批判为失败且不标记已同步，导致下一轮重复推送、
@@ -276,7 +277,6 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
                     documentAddIn.getDocId(), documentAddIn.getChannel());
             return;
         }
-        documentService.deleteByDocId(sourceDoc.getId());
         //删除xsky桶文件
         amazonS3Util.deleteFile(sourceDoc.getBucketPath(), sourceDoc.getBucketName());
     }
@@ -355,8 +355,7 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
             documentService.addDocument(documentDO);
             return documentDO;
         } else {
-            //先删除xskay桶的附件
-            amazonS3Util.deleteFile(sourceDoc.getBucketPath(), sourceDoc.getBucketName());
+            // 先更新记录，成功后再清理上一次转存对象。
             //有就更新
             if (isPersonalChannel(documentAddIn.getChannel())) {
                 // 个人知识库渠道：docType 固定为 personal，并刷新归属人与目标 dataset_id
@@ -366,18 +365,11 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
                 sourceDoc.setDocTypeName(getDocTypeName(PERSONAL_DOC_TYPE));
                 applyPersonalOwnerFields(sourceDoc, documentAddIn);
             } else {
-                String docType = documentAddIn.getTwoTagName();
+                String docType = sourceDocType(documentAddIn);
                 if(StringUtils.isEmpty(docType) || docType.length() == 0){
                     sourceDoc.setDocTypeName(getDocTypeName(sourceDoc.getDocType()));
                 }else{
                     if(!docType.equals(sourceDoc.getDocType())){
-                        if(StringUtils.isNotBlank(sourceDoc.getVectorId())){
-                            boolean oldDeleted = ragFlowService.deleteRagDocument(sourceDoc.getDocId());
-                            if(!oldDeleted){
-                                log.error("换库时候删除ragflow旧文档失败，需要人工核查，docId={}, oldDocType={}, oldVectorId={}, newDocType={}",
-                                        sourceDoc.getDocId(),sourceDoc.getDocType(),sourceDoc.getVectorId(),docType);
-                            }
-                        }
                         sourceDoc.setDocType(docType);
                     }
                     sourceDoc.setDocTypeName(getDocTypeName(sourceDoc.getDocType()));
@@ -387,7 +379,6 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
             sourceDoc.setBucketName(documentAddIn.getBackName());
             sourceDoc.setName(documentAddIn.getDocName());
             sourceDoc.setChannel(documentAddIn.getChannel());
-            sourceDoc.setMetadata(documentAddIn.getMetadata());
             sourceDoc.setParentDocName(documentAddIn.getParentDocName());
             sourceDoc.setIsAttachment(documentAddIn.getIsAttachment());
             if (dataSourceDO != null) {
@@ -404,7 +395,16 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
             if (dataSourceDO != null) {
                 sourceDoc.setDataSourceId(dataSourceDO.getId());
             }
-            documentService.updateByDocId(sourceDoc);
+            DocumentDO previous = documentService.updateSourceDocument(sourceDoc, documentAddIn.getMetadata(),
+                    isPersonalChannel(documentAddIn.getChannel()) || StringUtils.isNotBlank(sourceDocType(documentAddIn)));
+            try {
+                if (!Objects.equals(previous.getBucketPath(), sourceDoc.getBucketPath())
+                        || !Objects.equals(previous.getBucketName(), sourceDoc.getBucketName())) {
+                    amazonS3Util.deleteFile(previous.getBucketPath(), previous.getBucketName());
+                }
+            } catch (Exception e) {
+                log.warn("旧对象清理失败, docId={}, channel={}", sourceDoc.getDocId(), sourceDoc.getChannel(), e);
+            }
             return sourceDoc;
         }
 
@@ -413,14 +413,12 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
     @NotNull
     private DocumentDO getDocumentDO(DocumentAddIn documentAddIn) {
         DocumentDO documentDO = new DocumentDO();
-        // OICC 渠道（三合一制度库）文档统一归入法律合规库，其他渠道按文档名关键词路由
-        if ("oicc".equals(documentAddIn.getChannel())) {
-            documentDO.setDocType("legal_compliance");
-        } else if (isPersonalChannel(documentAddIn.getChannel())) {
+        // 公共库未指定有效分类时先落待分类，由 Python 探针判定。
+        if (isPersonalChannel(documentAddIn.getChannel())) {
             // 个人知识库渠道：docType 固定为 personal，不做关键词路由
             documentDO.setDocType(PERSONAL_DOC_TYPE);
         } else {
-            String docType = documentAddIn.getTwoTagName();
+            String docType = sourceDocType(documentAddIn);
             if(StringUtils.isEmpty(docType)){
                 documentDO.setDocType("pending_document");
                 log.info("[其他系统]AIDP文档打标说明：[文档ID: {},文档标题：{}]",documentAddIn.getDocId(),documentAddIn.getDocName());
@@ -505,14 +503,16 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
         if (Objects.isNull(documentAddIn.getAwsFilePath())) {
             throw new BusinessException(M0011, "awsFilePath");
         }
-        if(!Objects.isNull(documentAddIn.getTwoTagName())){
-            String docType = documentAddIn.getTwoTagName();
-            if(docType != null && docType.length() >0 ){
-                if(!docTypeMapper.existsByCode(docType)){
-                    throw new BusinessException(M0011, "docType");
-                }
-            }
+        String docType = sourceDocType(documentAddIn);
+        if (StringUtils.isNotBlank(docType) && !docTypeMapper.existsByCode(docType)) {
+            throw new BusinessException(M0011, "docType");
         }
+    }
+
+    /** 来源明确指定的分类优先；待归类表示尚未确定分类。 */
+    private String sourceDocType(DocumentAddIn documentAddIn) {
+        String docType = StringUtils.trimToEmpty(documentAddIn.getTwoTagName());
+        return "pending_document".equals(docType) ? "" : docType;
     }
 
     private String getDocTypeName(String docType) {
@@ -632,7 +632,7 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
         DocumentAddOut documentAddOut = new DocumentAddOut();
         int success = 0;
         int fail = 0;
-        // 落库受理成功、待后台向量化的文档清单（pending_document 类型不向量化，不进入该清单）
+        // 落库受理成功、待后台探针和向量化的文档清单
         List<DocumentAddIn> vectorPendingList = new ArrayList<>();
         StringBuilder failedIdsBuilder = new StringBuilder();
         // 失败明细：按「docId:原因」逐条拼接，随 resultmsg 一起返回，供调用方透传展示
@@ -672,8 +672,8 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
                         + "，已受理" + vectorPendingList.size() + "条向量化任务，后台逐条处理中");
                 documentAddOut.setResultcode(SUCCESS.getErrCode());
             } else {
-                documentAddOut.setResultmsg(M0022.getErrMsg() + "，成功" + success + "条，失败" + fail + "条");
-                documentAddOut.setResultcode(M0022.getErrCode());
+                documentAddOut.setResultmsg(M0021.getErrMsg() + "，成功" + success + "条，失败" + fail + "条");
+                documentAddOut.setResultcode(M0021.getErrCode());
             }
             // 去掉失败 docIds 尾部多余逗号
             String failedDocIds = failedIdsBuilder.toString();
@@ -737,8 +737,7 @@ public class AidpDocumentServiceImpl implements AidpDocumentService {
         try {
             DocumentDO sourceDoc = findSourceDoc(documentAddIn.getDocId(), documentAddIn.getChannel());
             if (sourceDoc != null) {
-                sourceDoc.setTaskStatus("failed");
-                documentService.updateByDocId(sourceDoc);
+                documentService.markVectorTaskFailed(sourceDoc.getId());
             }
         } catch (Exception e) {
             log.warn("向量化失败状态回写异常, docId={}", documentAddIn.getDocId(), e);

@@ -12,6 +12,10 @@ import java.util.List;
 public interface DocumentMapper extends Mapper<DocumentDO> {
     DocumentDO selectById(@Param("id") Long id);
 
+    DocumentDO selectByIdForMetadataUpdate(@Param("id") Long id);
+
+    DocumentDO selectSourceForLifecycleUpdate(@Param("docId") String docId, @Param("channel") String channel);
+
     DocumentDO selectByDocId(@Param("docId") String docId);
 
     List<DocumentDO> selectByDataSourceId(Long dataSourceId);
@@ -60,6 +64,9 @@ public interface DocumentMapper extends Mapper<DocumentDO> {
     int insert(DocumentDO document);
 
     int updateDocType(@Param("id") Long id, @Param("docType") String docType, @Param("docTypeName") String docTypeName);
+
+    int updateDocTypeAfterIndexDelete(@Param("id") Long id, @Param("docType") String docType,
+                                      @Param("docTypeName") String docTypeName, @Param("taskStatus") String taskStatus);
 
     int updateTaskStatus(@Param("id") Long id, @Param("taskStatus") String taskStatus);
 
